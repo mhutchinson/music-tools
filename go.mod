@@ -1,4 +1,4 @@
-module music-tools
+module github.com/mhutchinson/music-tools
 
 go 1.26.1
 
