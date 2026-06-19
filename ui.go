@@ -23,19 +23,20 @@ const (
 type TimeSignature struct {
 	Name            string
 	BeatsPerMeasure int
+	StepsPerBeat    int // Number of subdivisions per beat
 	Description     string
 }
 
 // Predefined time signatures.
 var DefaultSignatures = []TimeSignature{
-	{Name: "4/4", BeatsPerMeasure: 4, Description: "4 quarter-note beats (Common time)"},
-	{Name: "3/4", BeatsPerMeasure: 3, Description: "3 quarter-note beats (Waltz time)"},
-	{Name: "2/4", BeatsPerMeasure: 2, Description: "2 quarter-note beats"},
-	{Name: "6/8 (compound)", BeatsPerMeasure: 2, Description: "2 dotted-quarter beats"},
-	{Name: "6/8 (simple)", BeatsPerMeasure: 6, Description: "6 eighth-note beats"},
-	{Name: "12/8", BeatsPerMeasure: 4, Description: "4 dotted-quarter beats"},
-	{Name: "5/4", BeatsPerMeasure: 5, Description: "5 quarter-note beats (Odd meter)"},
-	{Name: "7/8", BeatsPerMeasure: 7, Description: "7 eighth-note beats (Odd meter)"},
+	{Name: "4/4", BeatsPerMeasure: 4, StepsPerBeat: 4, Description: "4 quarter-note beats (Common time)"},
+	{Name: "3/4", BeatsPerMeasure: 3, StepsPerBeat: 4, Description: "3 quarter-note beats (Waltz time)"},
+	{Name: "2/4", BeatsPerMeasure: 2, StepsPerBeat: 4, Description: "2 quarter-note beats"},
+	{Name: "6/8 (compound)", BeatsPerMeasure: 2, StepsPerBeat: 6, Description: "2 dotted-quarter beats"},
+	{Name: "6/8 (simple)", BeatsPerMeasure: 6, StepsPerBeat: 2, Description: "6 eighth-note beats"},
+	{Name: "12/8", BeatsPerMeasure: 4, StepsPerBeat: 6, Description: "4 dotted-quarter beats"},
+	{Name: "5/4", BeatsPerMeasure: 5, StepsPerBeat: 4, Description: "5 quarter-note beats (Odd meter)"},
+	{Name: "7/8", BeatsPerMeasure: 7, StepsPerBeat: 2, Description: "7 eighth-note beats (Odd meter)"},
 }
 
 // Message types for Bubble Tea event loop.
@@ -47,20 +48,25 @@ type flashResetMsg struct{}
 
 // Bubble Tea model struct.
 type model struct {
-	tapper       *Tapper
-	signatures   []TimeSignature
-	sigIndex     int
-	bpm          float64
-	consistency  float64
-	totalTaps    int
-	currentBeat  int
-	tickID       int
-	audioEnabled bool
-	flash        bool
-	lastTapTime  time.Time
-	lastBeatTime time.Time
-	mode         Mode
-	tempBPM      float64
+	tapper            *Tapper
+	signatures        []TimeSignature
+	sigIndex          int
+	bpm               float64
+	consistency       float64
+	totalTaps         int
+	currentBeat       int
+	tickID            int
+	audioEnabled      bool
+	flash             bool
+	lastTapTime       time.Time
+	lastBeatTime      time.Time
+	mode              Mode
+	tempBPM           float64
+	lastBarStartTime  time.Time
+	currentStep       int
+	tapGrid           []int
+	anchorTime        time.Time
+	totalStepsElapsed int64
 }
 
 func initialModel() model {
@@ -72,7 +78,42 @@ func initialModel() model {
 		lastBeatTime: time.Now(),
 		mode:         ModeFollow,
 		tempBPM:      120,
+		anchorTime:   time.Now(),
 	}
+}
+
+// handleSigChange adjusts metronome tracking states when the time signature changes.
+func (m *model) handleSigChange() tea.Cmd {
+	m.currentBeat = 0
+	m.currentStep = 0
+	if m.mode == ModeLocked {
+		sig := m.signatures[m.sigIndex]
+		totalSteps := sig.BeatsPerMeasure * sig.StepsPerBeat
+		m.tapGrid = make([]int, totalSteps*4)
+		m.totalStepsElapsed = 0
+		m.anchorTime = time.Now()
+		m.lastBarStartTime = m.anchorTime
+		m.lastBeatTime = m.anchorTime
+		m.tickID++
+
+		if m.audioEnabled {
+			PlayDownbeat()
+		}
+
+		_, stepDuration := m.getDurations()
+		return scheduleTick(stepDuration, m.tickID)
+	}
+	return nil
+}
+
+func (m *model) getDurations() (beatDuration time.Duration, stepDuration time.Duration) {
+	sig := m.signatures[m.sigIndex]
+	if m.bpm <= 0 {
+		return 0, 0
+	}
+	beatDuration = time.Duration(60.0 / m.bpm * float64(time.Second))
+	stepDuration = beatDuration / time.Duration(sig.StepsPerBeat)
+	return
 }
 
 // Init initializes the bubble tea model.
@@ -82,6 +123,12 @@ func (m model) Init() tea.Cmd {
 
 // Update handles CLI events and updates the model state.
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	resModel, cmd := m.updateInternal(msg)
+	UpdateStateSnapshot(&resModel)
+	return resModel, cmd
+}
+
+func (m model) updateInternal(msg tea.Msg) (model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		// 1. Intercept keys in Set Tempo mode
@@ -105,10 +152,25 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.tapper.Reset()
 				m.totalTaps = 0
 				m.currentBeat = 0
+				m.currentStep = 0
+				m.totalStepsElapsed = 0
+
+				// Initialize the tap grid
+				sig := m.signatures[m.sigIndex]
+				totalSteps := sig.BeatsPerMeasure * sig.StepsPerBeat
+				m.tapGrid = make([]int, totalSteps*4)
+
 				m.tickID++
-				m.lastBeatTime = time.Now()
-				beatDuration := time.Duration(60.0 / m.bpm * float64(time.Second))
-				return m, scheduleTick(beatDuration, m.tickID)
+				m.anchorTime = time.Now()
+				m.lastBeatTime = m.anchorTime
+				m.lastBarStartTime = m.anchorTime
+
+				if m.audioEnabled {
+					PlayDownbeat()
+				}
+
+				_, stepDuration := m.getDurations()
+				return m, scheduleTick(stepDuration, m.tickID)
 			case "up":
 				m.tempBPM += 5
 				if m.tempBPM > 300 {
@@ -143,33 +205,68 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 
 		case " ":
-			// Debounce check to ignore mechanical bounces or key repeats (holding down space)
 			now := time.Now()
-			if m.totalTaps > 0 && now.Sub(m.lastTapTime) < 120*time.Millisecond {
-				return m, nil
+
+			// Debounce check to ignore key repeats or taps that are too fast (120ms limit)
+			if m.totalTaps > 0 {
+				if now.Sub(m.lastTapTime) < 120*time.Millisecond {
+					return m, nil
+				}
 			}
 
 			m.lastTapTime = now
 
-			// Cancel any outstanding metronome ticks from previous sequence
-			m.tickID++
-
-			sig := m.signatures[m.sigIndex]
-
-			var beatIndex int
 			if m.mode == ModeLocked {
-				// Locked mode: align to the nearest beat of the constant metronome grid
-				beatDuration := time.Duration(60.0 / m.bpm * float64(time.Second))
+				sig := m.signatures[m.sigIndex]
+				beatDuration, _ := m.getDurations()
+
+				// 1. Determine nearest beat on the metronome grid for diagnostics
+				// Note: we do NOT mutate m.currentBeat, m.lastBeatTime, or playhead phase!
+				var beatIndex int
 				timeSinceLastBeat := now.Sub(m.lastBeatTime)
 				if timeSinceLastBeat < beatDuration/2 {
 					beatIndex = m.currentBeat
 				} else {
 					beatIndex = (m.currentBeat + 1) % sig.BeatsPerMeasure
 				}
+
+				// 2. Calculate column in the bar timeline where the tap landed.
+				totalSteps := sig.BeatsPerMeasure * sig.StepsPerBeat
+				totalWidth := totalSteps * 4
+				barDuration := beatDuration * time.Duration(sig.BeatsPerMeasure)
+
+				// Calculate elapsed time since start of the current bar
+				elapsed := now.Sub(m.lastBarStartTime)
+
+				// Map elapsed duration to fractional position in bar
+				frac := elapsed.Seconds() / barDuration.Seconds()
+				colIndex := int(math.Round(frac * float64(totalWidth)))
+				if colIndex >= totalWidth {
+					colIndex = 0 // Wrap around to start of bar
+				}
+				if colIndex < 0 {
+					colIndex = 0
+				}
+
+				// Register the tap in the grid
+				if m.tapGrid != nil && len(m.tapGrid) > colIndex {
+					m.tapGrid[colIndex] = 1
+				}
+
+				// 3. Register tap in the tapper for diagnostics/consistency statistics
+				_, m.consistency, m.totalTaps = m.tapper.Tap(now, beatIndex)
+
+				// 4. Trigger brief visual flash of the BPM box
+				m.flash = true
+				return m, flashResetCmd()
+
 			} else {
-				// Follow mode: determine index sequentially, accounting for skipped beats.
-				// This allows the user to speed up, slow down, or tap irregular intervals
-				// without the grid snapping locking the beat index.
+				// Follow mode: spacebar taps determine the metronome tempo/ticks
+				m.tickID++
+
+				sig := m.signatures[m.sigIndex]
+
+				var beatIndex int
 				if m.bpm == 0 || len(m.tapper.taps) < 2 {
 					if m.totalTaps == 0 {
 						beatIndex = 0
@@ -185,40 +282,35 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					beatIndex = (m.currentBeat + elapsedBeats) % sig.BeatsPerMeasure
 				}
-			}
 
-			bpm, consistency, totalTaps := m.tapper.Tap(now, beatIndex)
-			if m.mode == ModeFollow {
+				bpm, consistency, totalTaps := m.tapper.Tap(now, beatIndex)
 				m.bpm = bpm
 				m.consistency = consistency
-			} else {
-				// Locked mode: BPM is locked, but consistency is updated from tapping history
-				_, m.consistency = m.tapper.Stats()
-			}
-			m.totalTaps = totalTaps
-			m.currentBeat = beatIndex
-			m.lastBeatTime = now
+				m.totalTaps = totalTaps
+				m.currentBeat = beatIndex
+				m.lastBeatTime = now
 
-			// Brief visual flash
-			m.flash = true
-			cmds := []tea.Cmd{flashResetCmd()}
+				// Brief visual flash
+				m.flash = true
+				cmds := []tea.Cmd{flashResetCmd()}
 
-			// Play downbeat/beat sound if audio enabled
-			if m.audioEnabled {
-				if m.currentBeat == 0 {
-					PlaySound(soundDownbeat)
-				} else {
-					PlaySound(soundBeat)
+				// Play sound if audio enabled
+				if m.audioEnabled {
+					if m.currentBeat == 0 {
+						PlayDownbeat()
+					} else {
+						PlayBeat()
+					}
 				}
-			}
 
-			// If we have a valid BPM, schedule the next metronome tick
-			if m.bpm > 0 {
-				beatDuration := time.Duration(60.0 / m.bpm * float64(time.Second))
-				cmds = append(cmds, scheduleTick(beatDuration, m.tickID))
-			}
+				// Schedule the next metronome tick
+				if m.bpm > 0 {
+					beatDuration := time.Duration(60.0 / m.bpm * float64(time.Second))
+					cmds = append(cmds, scheduleTick(beatDuration, m.tickID))
+				}
 
-			return m, tea.Batch(cmds...)
+				return m, tea.Batch(cmds...)
+			}
 
 		case "t", "T":
 			m.mode = ModeSetTempo
@@ -254,73 +346,133 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "right", "tab":
 			m.sigIndex = (m.sigIndex + 1) % len(m.signatures)
-			m.currentBeat = 0
-			return m, nil
+			cmd := m.handleSigChange()
+			return m, cmd
 
 		case "left", "shift+tab":
 			m.sigIndex = (m.sigIndex - 1 + len(m.signatures)) % len(m.signatures)
-			m.currentBeat = 0
-			return m, nil
+			cmd := m.handleSigChange()
+			return m, cmd
 
 		// Direct keyboard number shortcuts for time signatures
 		case "4":
 			m.sigIndex = 0 // 4/4
-			m.currentBeat = 0
-			return m, nil
+			cmd := m.handleSigChange()
+			return m, cmd
 		case "3":
 			m.sigIndex = 1 // 3/4
-			m.currentBeat = 0
-			return m, nil
+			cmd := m.handleSigChange()
+			return m, cmd
 		case "2":
 			m.sigIndex = 2 // 2/4
-			m.currentBeat = 0
-			return m, nil
+			cmd := m.handleSigChange()
+			return m, cmd
 		case "6":
 			m.sigIndex = 3 // 6/8 compound
-			m.currentBeat = 0
-			return m, nil
+			cmd := m.handleSigChange()
+			return m, cmd
 		case "5":
 			m.sigIndex = 6 // 5/4
-			m.currentBeat = 0
-			return m, nil
+			cmd := m.handleSigChange()
+			return m, cmd
 		case "7":
 			m.sigIndex = 7 // 7/8
-			m.currentBeat = 0
-			return m, nil
+			cmd := m.handleSigChange()
+			return m, cmd
 		}
 
 	case tickMsg:
 		// Process the metronome tick only if it matches the current sequence and BPM is valid
 		if msg.id == m.tickID && m.bpm > 0 {
-			beatDuration := time.Duration(60.0 / m.bpm * float64(time.Second))
-			timeSinceLastTap := time.Since(m.lastTapTime)
-
 			sig := m.signatures[m.sigIndex]
+			beatDuration, stepDuration := m.getDurations()
 
-			// Only advance the beat if the user hasn't just manually tapped (debounce)
-			if timeSinceLastTap >= (beatDuration * 8 / 10) {
-				m.currentBeat = (m.currentBeat + 1) % sig.BeatsPerMeasure
-				m.lastBeatTime = time.Now()
-			}
+			if m.mode == ModeLocked {
+				totalSteps := sig.BeatsPerMeasure * sig.StepsPerBeat
 
-			// Play tick audio if enabled
-			if m.audioEnabled {
-				if m.currentBeat == 0 {
-					PlaySound(soundDownbeat)
-				} else {
-					PlaySound(soundBeat)
+				// Advance total steps elapsed
+				m.totalStepsElapsed++
+
+				// Compute currentStep from total steps elapsed
+				m.currentStep = int(m.totalStepsElapsed % int64(totalSteps))
+
+				// Compute theoretical expected time of the step we just entered to avoid jitter
+				expectedStepTime := m.anchorTime.Add(time.Duration(m.totalStepsElapsed) * stepDuration)
+
+				// Update lastBeatTime if we crossed a beat boundary
+				// and update currentBeat for metronome sound and visuals
+				if m.currentStep%sig.StepsPerBeat == 0 {
+					m.currentBeat = m.currentStep / sig.StepsPerBeat
+					m.lastBeatTime = expectedStepTime
+
+					// Play low-latency synthesized click if audio enabled
+					if m.audioEnabled {
+						if m.currentBeat == 0 {
+							PlayDownbeat()
+						} else {
+							PlayBeat()
+						}
+					}
 				}
+
+				if m.currentStep == 0 {
+					m.lastBarStartTime = expectedStepTime
+				}
+
+				// Pre-wipe taps in the upcoming step
+				stepStartCol := m.currentStep * 4
+				for c := stepStartCol; c < stepStartCol+4; c++ {
+					if m.tapGrid != nil && c < len(m.tapGrid) {
+						m.tapGrid[c] = 0
+					}
+				}
+
+				// Flash display (visual pulse on beats)
+				if m.currentStep%sig.StepsPerBeat == 0 {
+					m.flash = true
+				}
+
+				// Schedule the next tick drift-free
+				m.tickID++
+				nextStepTime := m.anchorTime.Add(time.Duration(m.totalStepsElapsed+1) * stepDuration)
+				durationToNextTick := time.Until(nextStepTime)
+				if durationToNextTick <= 0 {
+					durationToNextTick = 1 * time.Millisecond // catch up immediately
+				}
+
+				return m, tea.Batch(
+					flashResetCmd(),
+					scheduleTick(durationToNextTick, m.tickID),
+				)
+
+			} else { // ModeFollow
+				timeSinceLastTap := time.Since(m.lastTapTime)
+
+				// Only advance the beat if the user hasn't just manually tapped (debounce)
+				if timeSinceLastTap >= (beatDuration * 8 / 10) {
+					m.currentBeat = (m.currentBeat + 1) % sig.BeatsPerMeasure
+					m.lastBeatTime = time.Now()
+				}
+
+				// Play tick audio if enabled
+				if m.audioEnabled {
+					if m.currentBeat == 0 {
+						PlayDownbeat()
+					} else {
+						PlayBeat()
+					}
+				}
+
+				// Flash display
+				m.flash = true
+
+				// Schedule the next tick
+				m.tickID++
+				return m, tea.Batch(
+					flashResetCmd(),
+					scheduleTick(beatDuration, m.tickID),
+				)
 			}
-
-			// Flash display
-			m.flash = true
-
-			// Schedule the next tick
-			m.tickID++
-			return m, tea.Batch(
-				flashResetCmd(),
-				scheduleTick(beatDuration, m.tickID),
-			)
 		}
 
 	case flashResetMsg:
@@ -406,6 +558,14 @@ var (
 
 	beatInactiveStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#004C52"))
+
+	gridRowStyle = lipgloss.NewStyle().
+			MarginTop(0).
+			MarginBottom(0)
+
+	tapRowStyle = lipgloss.NewStyle().
+			MarginTop(0).
+			MarginBottom(1)
 )
 
 // View renders the CLI interface.
@@ -535,12 +695,17 @@ func (m model) View() string {
 		rightCol,
 	)
 
-	// 4. Beat indicator
-	beatIndicator := renderBeatIndicator(m.currentBeat, sig.BeatsPerMeasure)
-	beatContainer := lipgloss.NewStyle().
-		MarginTop(1).
-		MarginBottom(1).
-		Render(beatIndicator)
+	// 4. Beat indicator / sequencer grid
+	var beatContainer string
+	if m.mode == ModeLocked {
+		beatContainer = renderTimelineGrid(m)
+	} else {
+		beatIndicator := renderBeatIndicator(m.currentBeat, sig.BeatsPerMeasure)
+		beatContainer = lipgloss.NewStyle().
+			MarginTop(1).
+			MarginBottom(1).
+			Render(beatIndicator)
+	}
 
 	// 4.5 Diagnostics Panel
 	var diagContent string
@@ -622,7 +787,7 @@ func (m model) View() string {
 	if m.mode == ModeSetTempo {
 		instructions = helpStyle.Render("[Enter] Lock Tempo  •  [F] Follow Mode  •  [Esc] Cancel  •  [Q] Quit")
 	} else if m.mode == ModeLocked {
-		instructions = helpStyle.Render("[Space] Sync Phase  •  [T] Adjust Tempo  •  [F] Follow Mode (Unlock)  •  [M] Audio  •  [Q] Quit")
+		instructions = helpStyle.Render("[Space] Tap Beat  •  [T] Adjust Tempo  •  [F] Follow Mode (Unlock)  •  [M] Audio  •  [Q] Quit")
 	} else {
 		instructions = helpStyle.Render("[Space] Tap Beat  •  [R] Reset  •  [T] Lock Tempo  •  [←/→] Signature  •  [M] Audio  •  [Q] Quit")
 	}
@@ -750,4 +915,109 @@ func renderBeatIndicator(currentBeat int, beatsPerMeasure int) string {
 		}
 	}
 	return s
+}
+
+// renderTimelineGrid draws a full-width timeline representing a whole bar divided into 16th subdivisions.
+func renderTimelineGrid(m model) string {
+	sig := m.signatures[m.sigIndex]
+	totalSteps := sig.BeatsPerMeasure * sig.StepsPerBeat
+	totalWidth := totalSteps * 4
+
+	// 1. Playhead Row (Row 1)
+	playheadCol := m.currentStep * 4
+	var playheadBuilder strings.Builder
+	for c := 0; c < totalWidth; c++ {
+		if c == playheadCol {
+			playheadBuilder.WriteString(lipgloss.NewStyle().Foreground(accentColor).Bold(true).Render("▼"))
+		} else {
+			playheadBuilder.WriteString(" ")
+		}
+	}
+	playheadRow := playheadBuilder.String()
+
+	// 2. Timeline Grid Row (Row 2)
+	var gridBuilder strings.Builder
+	for s := 0; s < totalSteps; s++ {
+		isActive := s == m.currentStep
+		isDownbeat := s == 0
+		isBeat := s%sig.StepsPerBeat == 0
+		isSub := false
+
+		var symbol string
+		var symStyle lipgloss.Style
+
+		if isDownbeat {
+			symbol = "❶"
+			if isActive {
+				symStyle = downbeatActiveStyle
+			} else {
+				symStyle = downbeatInactiveStyle
+			}
+		} else if isBeat {
+			beatNum := (s / sig.StepsPerBeat) + 1
+			switch beatNum {
+			case 2: symbol = "❷"
+			case 3: symbol = "❸"
+			case 4: symbol = "❹"
+			case 5: symbol = "❺"
+			case 6: symbol = "❻"
+			case 7: symbol = "❼"
+			default: symbol = "●"
+			}
+			if isActive {
+				symStyle = beatActiveStyle
+			} else {
+				symStyle = beatInactiveStyle
+			}
+		} else {
+			// Subdivision (8th note or 16th note)
+			isEighth := (sig.StepsPerBeat == 4 && s%2 == 0) || (sig.StepsPerBeat == 6 && s%3 == 0)
+			if isEighth {
+				symbol = "┼"
+				if isActive {
+					symStyle = lipgloss.NewStyle().Foreground(primaryColor).Bold(true)
+				} else {
+					symStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#4c3b7a"))
+				}
+			} else {
+				symbol = "·"
+				if isActive {
+					symStyle = lipgloss.NewStyle().Foreground(secondaryColor).Bold(true)
+				} else {
+					symStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#222222"))
+				}
+			}
+			isSub = true
+		}
+
+		gridBuilder.WriteString(symStyle.Render(symbol))
+		if s < totalSteps-1 {
+			var lineStyle lipgloss.Style
+			if isSub {
+				lineStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#161616"))
+			} else {
+				lineStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#2f2f2f"))
+			}
+			gridBuilder.WriteString(lineStyle.Render("───"))
+		}
+	}
+	gridRow := gridRowStyle.Render(gridBuilder.String())
+
+	// 3. Tap Registration Row (Row 3)
+	var tapBuilder strings.Builder
+	for c := 0; c < totalWidth; c++ {
+		if m.tapGrid != nil && c < len(m.tapGrid) && m.tapGrid[c] == 1 {
+			tapBuilder.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#2ecc71")).Bold(true).Render("▲"))
+		} else {
+			tapBuilder.WriteString(" ")
+		}
+	}
+	tapRow := tapRowStyle.Render(tapBuilder.String())
+
+	return lipgloss.JoinVertical(
+		lipgloss.Left,
+		playheadRow,
+		gridRow,
+		tapRow,
+	)
 }
