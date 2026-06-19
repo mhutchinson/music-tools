@@ -79,6 +79,14 @@ func UpdateStateSnapshot(m *model) {
 	}
 }
 
+// UpdateStateSnapshotBeat updates only the beat and step fields, avoiding heavy allocations.
+func UpdateStateSnapshotBeat(beat, step int) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	stateSnapshot.CurrentBeat = beat
+	stateSnapshot.CurrentStep = step
+}
+
 // StartServer spins up the background HTTP stats server.
 func StartServer(addr string) {
 	go func() {
@@ -86,11 +94,12 @@ func StartServer(addr string) {
 			w.Header().Set("Content-Type", "application/json")
 			
 			stateMu.RLock()
-			defer stateMu.RUnlock()
+			snap := stateSnapshot
+			stateMu.RUnlock()
 
 			enc := json.NewEncoder(w)
 			enc.SetIndent("", "  ")
-			_ = enc.Encode(stateSnapshot)
+			_ = enc.Encode(snap)
 		})
 
 		// Ignore errors on listening (e.g. port already in use)

@@ -77,6 +77,7 @@ func PlayDownbeat() {
 	if !audioReady || playerDownbeat == nil {
 		return
 	}
+	playerDownbeat.Reset()
 	_, _ = playerDownbeat.Seek(0, io.SeekStart)
 	playerDownbeat.Play()
 }
@@ -86,6 +87,7 @@ func PlayBeat() {
 	if !audioReady || playerBeat == nil {
 		return
 	}
+	playerBeat.Reset()
 	_, _ = playerBeat.Seek(0, io.SeekStart)
 	playerBeat.Play()
 }
